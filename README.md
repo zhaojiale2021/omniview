@@ -1,6 +1,7 @@
 # Omniview — 360° 全景视频播放器
 
 [![CI](https://github.com/zhaojiale2021/omniview/actions/workflows/ci.yml/badge.svg)](https://github.com/zhaojiale2021/omniview/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 基于 Rust 的桌面视频播放器：支持普通视频与 360° 全景视频，进程内解码（ffmpeg-next），GPU 渲染（wgpu + egui）。
 
@@ -40,7 +41,7 @@ app (winit 事件循环 / 接线)
 
 ## 环境要求（WSL / Linux）
 
-- Rust 工具链：`rustup` 或发行版包（`cargo 1.8x+`，edition 2024）
+- Rust 工具链：`rustup`（Rust 1.85+，edition 2024）
 - 系统 FFmpeg **仅用于测试 fixture 生成**（`sudo apt install ffmpeg`）；播放器本身通过 `ffmpeg-next` crate 进程内解码，不依赖外部二进制
 - GUI 需要 WSLg（WSL2 默认开启）；音频通过 WSLg 的 PulseAudio/PipeWire 输出
 - crates 镜像已在 `.cargo/config.toml` 配置（rsproxy.cn），无需手动设置
@@ -104,3 +105,7 @@ cargo run --release --example decode_bench -- file.mp4
 | `Esc` | 退出全屏；再次按下退出程序 |
 
 全屏下鼠标不动 3 秒自动隐藏控制条。拖拽文件到窗口可直接打开。
+
+## License
+
+[MIT](./LICENSE)
