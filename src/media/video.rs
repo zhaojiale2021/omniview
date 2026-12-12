@@ -89,10 +89,18 @@ impl VideoQueue {
                 break;
             }
         }
-        if !q.is_empty() {
+        if last.is_some() {
             self.space.notify_one();
         }
         (last, q.len())
+    }
+
+    pub fn pop(&self) -> Option<VideoFrame> {
+        let frame = self.frames.lock().unwrap().pop_front();
+        if frame.is_some() {
+            self.space.notify_one();
+        }
+        frame
     }
 
     /// Wake a decoder thread blocked waiting for queue space.  Used on
@@ -112,6 +120,8 @@ pub enum DecoderCmd {
 
 pub struct VideoDecoder {
     queue: Arc<VideoQueue>,
+    finished: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl VideoDecoder {
@@ -130,18 +140,28 @@ impl VideoDecoder {
         let paused = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
         let queue = Arc::new(VideoQueue::new());
+        let finished = Arc::new(AtomicBool::new(false));
 
         let st = stopped.clone();
         let pa = paused.clone();
         let p = path.to_string();
         let ct = cmd_tx.clone();
         let q = queue.clone();
+        let done = finished.clone();
 
         thread::spawn(move || {
             decode_packets_loop(&p, start_pos, pkt_rx, q, cmd_rx, st, pa, video_track);
+            done.store(true, Ordering::Release);
         });
 
-        (Self { queue }, ct)
+        (
+            Self {
+                queue,
+                finished,
+                stopped,
+            },
+            ct,
+        )
     }
 
     /// Pop the frames the media clock has reached.
@@ -154,8 +174,17 @@ impl VideoDecoder {
         self.queue.len()
     }
 
+    pub fn pop_frame(&self) -> Option<VideoFrame> {
+        self.queue.pop()
+    }
+
+    pub fn finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
     /// Wake the decoder thread if it is blocked waiting for queue space.
     pub fn interrupt(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
         self.queue.wake();
     }
 }
@@ -287,26 +316,29 @@ fn decode_packets_loop(
         }
 
         // Read the next packet from the demux channel.
-        let packet = match pkt_rx.recv() {
+        let eof = match pkt_rx.recv() {
             Ok(p) => {
                 if first_packet {
                     first_packet = false;
                     tracing::info!("Video: first packet received");
                 }
-                p
+                if let Err(e) = decoder.send_packet(&p) {
+                    if matches!(e, ffmpeg::Error::Eof) {
+                        break;
+                    }
+                    tracing::debug!("send_packet: {e}");
+                    continue;
+                }
+                false
             }
             Err(_) => {
-                tracing::warn!("Video: packet channel closed (demux stopped or EOF)");
-                break;
+                if let Err(e) = decoder.send_eof() {
+                    tracing::warn!("Video: failed to flush decoder: {e}");
+                    break;
+                }
+                true
             }
         };
-        if let Err(e) = decoder.send_packet(&packet) {
-            if matches!(e, ffmpeg::Error::Eof) {
-                break;
-            }
-            tracing::debug!("send_packet: {e}");
-            continue;
-        }
 
         let mut decoded = frame::Video::empty();
         let mut corrupt_dropped = 0u64;
@@ -349,10 +381,6 @@ fn decode_packets_loop(
             if stopped.load(Ordering::Relaxed) {
                 break 'outer;
             }
-            if paused.load(Ordering::Relaxed) {
-                continue 'outer;
-            }
-
             if let Err(e) = scaler.run(&decoded, &mut nv12) {
                 tracing::debug!("scale: {e}");
                 continue;
@@ -409,9 +437,11 @@ fn decode_packets_loop(
             };
             queue.push(frame_out, &stopped);
         }
+        if eof {
+            break;
+        }
     }
 
-    let _ = decoder.send_eof();
     tracing::info!("Video: decode loop finished (frames_sent={frames_sent})");
 }
 
@@ -440,4 +470,38 @@ fn pad_plane_into(
             .copy_from_slice(&src[r * src_stride..r * src_stride + row_bytes]);
     }
     padded as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::demux::Demux;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn interrupt_stops_decoder_blocked_on_full_frame_queue() {
+        let path = "/tmp/test_v.mp4";
+        let mut demux = Demux::open(path, 0.0, None);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(result) = demux.poll_ready() {
+                result.unwrap();
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (video, _cmd) =
+            VideoDecoder::from_packets(path, demux.take_channels().unwrap(), 0.0, None);
+        while video.buffered() < FRAME_QUEUE_CAP && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(video.buffered(), FRAME_QUEUE_CAP);
+        video.interrupt();
+        while !video.finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(video.finished());
+        demux.stop();
+    }
 }

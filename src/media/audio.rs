@@ -18,6 +18,117 @@ use cpal::traits::{DeviceTrait, StreamTrait};
 use ffmpeg::{channel_layout::ChannelLayout, codec, error, filter, format, frame, media, software};
 use ffmpeg_next as ffmpeg;
 
+pub const EQUALIZER_FREQUENCIES: [f32; 5] = [60.0, 250.0, 1000.0, 4000.0, 12000.0];
+pub const EQUALIZER_GAIN_LIMIT: f32 = 12.0;
+
+#[derive(Clone, Copy, Default)]
+struct FilterState {
+    z1: f32,
+    z2: f32,
+}
+
+struct EqualizerBand {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    states: Vec<FilterState>,
+}
+
+impl EqualizerBand {
+    fn new(frequency: f32, gain: f32, sample_rate: u32, channels: u16) -> Self {
+        let mut band = Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            states: vec![FilterState::default(); channels as usize],
+        };
+        band.configure(frequency, gain, sample_rate);
+        band
+    }
+
+    fn configure(&mut self, frequency: f32, gain: f32, sample_rate: u32) {
+        self.states.fill(FilterState::default());
+        let rate = sample_rate as f32;
+        if gain == 0.0 || frequency >= rate / 2.0 {
+            self.b0 = 1.0;
+            self.b1 = 0.0;
+            self.b2 = 0.0;
+            self.a1 = 0.0;
+            self.a2 = 0.0;
+            return;
+        }
+        let amplitude = 10.0_f32.powf(gain / 40.0);
+        let angle = std::f32::consts::TAU * frequency / rate;
+        let alpha = angle.sin() / 2.0;
+        let b1 = -2.0 * angle.cos();
+        let a0 = 1.0 + alpha / amplitude;
+        self.b0 = (1.0 + alpha * amplitude) / a0;
+        self.b1 = b1 / a0;
+        self.b2 = (1.0 - alpha * amplitude) / a0;
+        self.a1 = b1 / a0;
+        self.a2 = (1.0 - alpha / amplitude) / a0;
+    }
+
+    fn process(&mut self, sample: f32, channel: usize) -> f32 {
+        let state = &mut self.states[channel];
+        let output = self.b0 * sample + state.z1;
+        state.z1 = self.b1 * sample - self.a1 * output + state.z2;
+        state.z2 = self.b2 * sample - self.a2 * output;
+        output
+    }
+}
+
+struct Equalizer {
+    rate: u32,
+    gains: [f32; 5],
+    bands: Vec<EqualizerBand>,
+}
+
+impl Equalizer {
+    fn new(rate: u32, channels: u16) -> Self {
+        Self {
+            rate,
+            gains: [0.0; 5],
+            bands: EQUALIZER_FREQUENCIES
+                .iter()
+                .map(|&frequency| EqualizerBand::new(frequency, 0.0, rate, channels))
+                .collect(),
+        }
+    }
+
+    fn set_gains(&mut self, gains: [f32; 5]) {
+        if self.gains == gains {
+            return;
+        }
+        for (((band, &frequency), gain), previous) in self
+            .bands
+            .iter_mut()
+            .zip(EQUALIZER_FREQUENCIES.iter())
+            .zip(gains)
+            .zip(self.gains)
+        {
+            if gain != previous {
+                band.configure(frequency, gain, self.rate);
+            }
+        }
+        self.gains = gains;
+    }
+
+    fn process(&mut self, mut sample: f32, channel: usize) -> f32 {
+        if self.gains == [0.0; 5] {
+            return sample;
+        }
+        for band in &mut self.bands {
+            sample = band.process(sample, channel);
+        }
+        sample
+    }
+}
+
 /// Send handle to the audio actor thread.  The actor owns the cpal output
 /// stream (cpal streams are !Send, so they live on the thread that built
 /// them); every field here is safe to share and to move across threads.
@@ -56,6 +167,14 @@ impl AudioHandle {
         self.shared.night_mode.store(on, Ordering::Relaxed);
     }
 
+    pub fn set_equalizer(&self, gains: [f32; 5]) {
+        *self
+            .shared
+            .equalizer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = gains;
+    }
+
     pub fn start_stream(&self) {
         let _ = self.cmd_tx.send(AudioCmd::StartStream);
     }
@@ -74,6 +193,22 @@ impl AudioHandle {
     /// Samples waiting in the ring (pipeline pre-roll / diagnostics).
     pub fn buffered_samples(&self) -> usize {
         self.ring.lock().map(|b| b.len()).unwrap_or(0)
+    }
+
+    pub fn finished(&self) -> bool {
+        self.decoding_finished() && self.buffered_samples() == 0
+    }
+
+    pub fn decoding_finished(&self) -> bool {
+        self.shared.stopped.load(Ordering::Acquire)
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.shared
+            .error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     pub fn underruns(&self) -> u64 {
@@ -195,8 +330,10 @@ pub struct Shared {
     volume: Mutex<f32>,
     paused: AtomicBool,
     stopped: AtomicBool,
+    error: Mutex<Option<String>>,
     samples_played: Arc<AtomicU64>,
     night_mode: AtomicBool,
+    equalizer: Mutex<[f32; 5]>,
     /// Count of callback periods that had to zero-fill (ring underflow).
     /// Reported periodically so a "stutters every few seconds" issue can be
     /// attributed to audio starvation vs video/render starvation.
@@ -242,15 +379,19 @@ impl AudioPipeline {
         let shared = Arc::new(Shared {
             buffer: Arc::new(Mutex::new(VecDeque::new())),
             volume: Mutex::new(0.8),
-            paused: AtomicBool::new(false),
+            paused: AtomicBool::new(true),
             stopped: AtomicBool::new(false),
+            error: Mutex::new(None),
             samples_played: samples_played.clone(),
             night_mode: AtomicBool::new(false),
+            equalizer: Mutex::new([0.0; 5]),
             underruns: Arc::new(AtomicU64::new(0)),
         });
 
         // ── cpal output stream ────────────────────────────────────
         let build_stream = |rate: u32, ch: u16, sh: Arc<Shared>| -> Result<cpal::Stream, String> {
+            let error_shared = sh.clone();
+            let mut equalizer = Equalizer::new(rate, ch);
             let cfg = cpal::StreamConfig {
                 channels: ch,
                 sample_rate: cpal::SampleRate(rate),
@@ -265,6 +406,11 @@ impl AudioPipeline {
                         return; // do NOT advance samples_played — pause freezes the master clock
                     }
                     let vol = sh.volume.lock().map(|v| *v).unwrap_or(1.0);
+                    let gains = *sh
+                        .equalizer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    equalizer.set_gains(gains);
                     match sh.buffer.lock() {
                         Ok(mut buf) => {
                             // Advance the master clock only for REAL
@@ -281,7 +427,7 @@ impl AudioPipeline {
                             let take = data.len().min(buf.len());
                             let night = sh.night_mode.load(Ordering::Relaxed);
                             for (i, s) in buf.drain(..take).enumerate() {
-                                let mut v = s * vol;
+                                let mut v = equalizer.process(s, i % ch as usize) * vol;
                                 if night {
                                     // Soft-knee limiter: keep loud passages
                                     // under control for late-night listening.
@@ -290,7 +436,7 @@ impl AudioPipeline {
                                         v = (0.7 + 0.3 * (a - 0.7).tanh()) * v.signum();
                                     }
                                 }
-                                data[i] = v;
+                                data[i] = v.clamp(-1.0, 1.0);
                             }
                             let real = take as u64;
                             for s in &mut data[take..] {
@@ -306,7 +452,14 @@ impl AudioPipeline {
                         Err(_) => data.fill(0.0),
                     }
                 },
-                |e| tracing::error!("cpal audio: {e}"),
+                move |error| {
+                    let message = format!("音频输出失败: {error}");
+                    tracing::error!("{message}");
+                    *error_shared
+                        .error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
+                },
                 None,
             )
             .map_err(|e| format!("cpal stream: {e}"))
@@ -421,21 +574,29 @@ impl AudioPipeline {
                     audio_track,
                 )
             }));
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::error!("Audio decoder: {e}"),
+            let error = match result {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e),
                 Err(p) => {
                     let msg = p
                         .downcast_ref::<&str>()
                         .map(|s| s.to_string())
                         .or_else(|| p.downcast_ref::<String>().cloned())
                         .unwrap_or_else(|| "unknown panic".into());
-                    tracing::error!("Audio decoder PANICKED: {msg}");
+                    Some(format!("decoder panic: {msg}"))
                 }
+            };
+            if let Some(error) = error {
+                tracing::error!("Audio decoder: {error}");
+                *sh_thread
+                    .error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some(format!("音频解码失败: {error}"));
             }
             tracing::info!("Audio: decoder thread finished");
             // Signal the cpal callback to stop expecting data.
-            sh_thread.stopped.store(true, Ordering::Relaxed);
+            sh_thread.stopped.store(true, Ordering::Release);
         });
 
         Ok(AudioPipeline {
@@ -473,7 +634,13 @@ impl AudioPipeline {
     /// samples audible, synchronized with the media clock start.
     pub fn start_stream(&self) {
         if let Err(e) = self.stream.play() {
-            tracing::error!("cpal play: {e}");
+            let message = format!("启动音频输出失败: {e}");
+            tracing::error!("{message}");
+            *self
+                .shared
+                .error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
         }
     }
 
@@ -573,12 +740,20 @@ fn decode_audio_packets(
         |decoder: &codec::decoder::Audio, speed: f64| -> Result<filter::Graph, String> {
             let mut graph = filter::Graph::new();
 
+            let layout = if decoder.channel_layout().is_empty() {
+                ChannelLayout::default(decoder.channels() as i32)
+            } else {
+                decoder.channel_layout()
+            };
+            if layout.is_empty() {
+                return Err("unknown audio channel layout".into());
+            }
             let args = format!(
                 "time_base={}:sample_rate={}:sample_fmt={}:channel_layout=0x{:x}",
                 decoder.time_base(),
                 decoder.rate(),
                 decoder.format().name(),
-                decoder.channel_layout().bits()
+                layout.bits()
             );
 
             graph
@@ -652,27 +827,13 @@ fn decode_audio_packets(
                             Ok(AudioCmd::Pause(false)) => break,
                             Ok(AudioCmd::Speed(s)) => {
                                 // Update speed even while paused.
-                                if (s - 1.0).abs() < 1e-9 {
-                                    atempo = None;
+                                atempo = if (s - 1.0).abs() < 1e-9 {
+                                    None
                                 } else {
-                                    match build_atempo(&decoder, s) {
-                                        Ok(g) => atempo = Some(g),
-                                        Err(e) => {
-                                            // Loud, diagnosable failure: the
-                                            // clock still multiplies by speed
-                                            // even when atempo is None, so a
-                                            // silent None desyncs A/V at
-                                            // speed != 1.
-                                            tracing::error!(
-                                                "atempo filter build failed (codec={}, speed={:.3}): {}",
-                                                decoder.format().name(),
-                                                s,
-                                                e
-                                            );
-                                            atempo = None;
-                                        }
-                                    }
-                                }
+                                    Some(build_atempo(&decoder, s).map_err(|error| {
+                                        format!("无法设置音频速度 {s:.2}×: {error}")
+                                    })?)
+                                };
                             }
                             Ok(AudioCmd::Pause(true)) => {} // already paused — no-op
                             Ok(AudioCmd::Volume) => {}      // applied in cpal callback
@@ -683,22 +844,14 @@ fn decode_audio_packets(
                     }
                 }
                 Ok(AudioCmd::Speed(s)) => {
-                    if (s - 1.0).abs() < 1e-9 {
-                        atempo = None;
+                    atempo = if (s - 1.0).abs() < 1e-9 {
+                        None
                     } else {
-                        match build_atempo(&decoder, s) {
-                            Ok(g) => atempo = Some(g),
-                            Err(e) => {
-                                tracing::error!(
-                                    "atempo filter build failed (codec={}, speed={:.3}): {}",
-                                    decoder.format().name(),
-                                    s,
-                                    e
-                                );
-                                atempo = None;
-                            }
-                        }
-                    }
+                        Some(
+                            build_atempo(&decoder, s)
+                                .map_err(|error| format!("无法设置音频速度 {s:.2}×: {error}"))?,
+                        )
+                    };
                 }
                 Ok(AudioCmd::Volume) => {}      // applied in cpal callback
                 Ok(AudioCmd::StartStream) => {} // handled by the actor
@@ -730,6 +883,7 @@ fn decode_audio_packets(
 
         // (4) Receive decoded frames.
         while decoder.receive_frame(&mut decoded).is_ok() {
+            ensure_channel_layout(&mut decoded)?;
             // Discard audio decoded before the seek target: the demux seeks
             // BACKWARD to a keyframe, and without this filter the ring plays
             // pre-target audio, leaving A/V desynced by the keyframe
@@ -777,7 +931,8 @@ fn decode_audio_packets(
                 vec![std::mem::replace(&mut decoded, frame::Audio::empty())]
             };
 
-            for f in frames_to_resample {
+            for mut f in frames_to_resample {
+                ensure_channel_layout(&mut f)?;
                 // Resample to interleaved f32 @ target rate/channels.
                 if resampler.is_none() {
                     resampler = Some(new_resampler(&f, channels, sample_rate)?);
@@ -789,8 +944,7 @@ fn decode_audio_packets(
                     tracing::warn!("audio swr run: {e}; rebuilding resampler");
                     resampler = Some(new_resampler(&f, channels, sample_rate)?);
                     if let Err(e2) = resampler.as_mut().unwrap().run(&f, &mut resampled) {
-                        tracing::warn!("audio swr run after rebuild: {e2}");
-                        continue;
+                        return Err(format!("audio resampling failed: {e2}"));
                     }
                 }
 
@@ -823,12 +977,14 @@ fn decode_audio_packets(
     decoder.send_eof().map_err(|e| format!("send eof: {e}"))?;
     // Receive any remaining decoded frames after EOF.
     while decoder.receive_frame(&mut decoded).is_ok() {
+        ensure_channel_layout(&mut decoded)?;
         if let Some(ref mut graph) = atempo {
             let _ = graph.get("in").unwrap().source().add(&decoded);
             loop {
                 match graph.get("out").unwrap().sink().frame(&mut filtered) {
                     Ok(()) => {
-                        let f = std::mem::replace(&mut filtered, frame::Audio::empty());
+                        let mut f = std::mem::replace(&mut filtered, frame::Audio::empty());
+                        ensure_channel_layout(&mut f)?;
                         let Some(resampler) = resampler.as_mut() else {
                             break;
                         };
@@ -838,6 +994,7 @@ fn decode_audio_packets(
                         }
                         valid_f32_samples(&resampled, &mut sample_buf);
                         if !sample_buf.is_empty() {
+                            pushed_batches += 1;
                             sink(&sample_buf);
                         }
                     }
@@ -858,6 +1015,7 @@ fn decode_audio_packets(
             }
             valid_f32_samples(&resampled, &mut sample_buf);
             if !sample_buf.is_empty() {
+                pushed_batches += 1;
                 sink(&sample_buf);
             }
         }
@@ -869,7 +1027,8 @@ fn decode_audio_packets(
         loop {
             match graph.get("out").unwrap().sink().frame(&mut filtered) {
                 Ok(()) => {
-                    let f = std::mem::replace(&mut filtered, frame::Audio::empty());
+                    let mut f = std::mem::replace(&mut filtered, frame::Audio::empty());
+                    ensure_channel_layout(&mut f)?;
                     let Some(resampler) = resampler.as_mut() else {
                         break;
                     };
@@ -879,6 +1038,7 @@ fn decode_audio_packets(
                     }
                     valid_f32_samples(&resampled, &mut sample_buf);
                     if !sample_buf.is_empty() {
+                        pushed_batches += 1;
                         sink(&sample_buf);
                     }
                 }
@@ -902,6 +1062,7 @@ fn decode_audio_packets(
                 }
                 valid_f32_samples(&resampled, &mut sample_buf);
                 if !sample_buf.is_empty() {
+                    pushed_batches += 1;
                     sink(&sample_buf);
                 }
             }
@@ -913,6 +1074,21 @@ fn decode_audio_packets(
         }
     }
 
+    if pushed_batches == 0 {
+        return Err("音频轨道没有可播放的样本".into());
+    }
+    Ok(())
+}
+
+fn ensure_channel_layout(frame: &mut frame::Audio) -> Result<(), String> {
+    if frame.channel_layout().is_empty() {
+        let channels = frame.channels();
+        let layout = ChannelLayout::default(channels as i32);
+        if channels == 0 || layout.is_empty() {
+            return Err("unknown audio channel layout".into());
+        }
+        frame.set_channel_layout(layout);
+    }
     Ok(())
 }
 
@@ -964,6 +1140,83 @@ fn valid_f32_samples(frame: &ffmpeg::frame::Audio, out: &mut Vec<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equalizer_boosts_and_cuts_the_selected_frequency() {
+        fn gain_at(gain: f32, frequency: f32) -> f32 {
+            let mut eq = Equalizer::new(48_000, 1);
+            eq.set_gains([0.0, 0.0, gain, 0.0, 0.0]);
+            let mut input_power = 0.0;
+            let mut output_power = 0.0;
+            for i in 0..48_000 {
+                let sample = (std::f32::consts::TAU * frequency * i as f32 / 48_000.0).sin();
+                let output = eq.process(sample, 0);
+                if i >= 24_000 {
+                    input_power += sample * sample;
+                    output_power += output * output;
+                }
+            }
+            (output_power / input_power).sqrt()
+        }
+
+        assert!((3.9..4.1).contains(&gain_at(12.0, 1000.0)));
+        assert!((0.24..0.26).contains(&gain_at(-12.0, 1000.0)));
+        assert!((0.95..1.1).contains(&gain_at(12.0, 100.0)));
+    }
+
+    #[test]
+    fn equalizer_preserves_channel_isolation_and_ignores_out_of_range_bands() {
+        let mut eq = Equalizer::new(16_000, 2);
+        eq.set_gains([0.0, 0.0, 12.0, 0.0, 12.0]);
+        eq.process(1.0, 0);
+        for _ in 0..32 {
+            assert_eq!(eq.process(0.0, 1), 0.0);
+        }
+        eq.set_gains([0.0, 0.0, 0.0, 0.0, 12.0]);
+        assert_eq!(eq.process(0.5, 0), 0.5);
+        eq.set_gains([0.0; 5]);
+        assert_eq!(eq.process(-0.5, 0), -0.5);
+    }
+
+    #[test]
+    fn decodes_pcm_with_unspecified_channel_layout() {
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let mut samples = 0;
+        let mut nonzero = false;
+        decode_audio_packets(
+            "/tmp/test_audio.wav",
+            cmd_rx,
+            44100,
+            2,
+            0.0,
+            |batch| {
+                samples += batch.len();
+                nonzero |= batch.iter().any(|sample| sample.abs() > 0.001);
+            },
+            None,
+        )
+        .unwrap();
+        assert!(nonzero);
+        assert!((samples as i64 - 2 * 44100 * 2).abs() < 1000);
+    }
+
+    #[test]
+    fn slows_pcm_with_unspecified_channel_layout() {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        cmd_tx.send(AudioCmd::Speed(0.5)).unwrap();
+        let mut samples = 0;
+        decode_audio_packets(
+            "/tmp/test_audio.wav",
+            cmd_rx,
+            44100,
+            2,
+            0.0,
+            |batch| samples += batch.len(),
+            None,
+        )
+        .unwrap();
+        assert!(samples > 300_000, "tempo output too short: {samples}");
+    }
 
     #[test]
     fn decodes_audio_pcm() {

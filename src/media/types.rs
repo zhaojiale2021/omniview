@@ -19,12 +19,14 @@ pub enum Command {
     #[allow(dead_code)] // explicit pause binding; UI/keyboard currently uses Toggle
     Pause,
     Toggle,
+    StepFrame,
     Seek(f64),
     SetSpeed(f64),
     SetVolume(f32),
     SetNightMode(bool),
-    SetAudioTrack(usize),
-    SetVideoTrack(usize),
+    SetEqualizer([f32; 5]),
+    SetAudioTrack(Option<usize>),
+    SetVideoTrack(Option<usize>),
     #[allow(dead_code)] // controller-level stop; window close tears down via Drop
     Stop,
 }

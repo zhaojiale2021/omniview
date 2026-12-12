@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::HostTrait;
 
-use crate::media::audio::{AudioHandle, spawn_audio_actor};
+use crate::media::audio::{AudioHandle, EQUALIZER_GAIN_LIMIT, spawn_audio_actor};
 use crate::media::clock::MediaClock;
-use crate::media::demux::Demux;
+use crate::media::demux::{Demux, TrackInfo};
 use crate::media::types::{Command, PlaybackState, VideoFrame};
 use crate::media::video::{DecoderCmd, VideoDecoder};
 
@@ -67,17 +67,18 @@ impl Drop for Pipeline {
 #[derive(Debug, Clone, Default)]
 struct PipelineInfo {
     duration: f64,
-    audio_tracks: Vec<usize>,
-    video_tracks: Vec<usize>,
+    audio_tracks: Vec<TrackInfo>,
+    video_tracks: Vec<TrackInfo>,
+    audio_warning: Option<String>,
 }
 
 /// Seconds of decoded audio the worker pre-rolls before declaring the
 /// pipeline ready.  The cpal stream starts paused, so the ring fills with
 /// the first samples after the seek target; starting playback then plays
 /// audio and video together from the same instant (no startup freeze, no
-/// A/V offset).  0.5s gives the ring headroom against the first demux I/O
+/// A/V offset).  0.25s leaves headroom in the 0.4s ring for the first demux I/O
 /// hiccup right after open/seek.
-const AUDIO_PREROLL_SECS: f64 = 0.5;
+const AUDIO_PREROLL_SECS: f64 = 0.25;
 /// Hard cap on the pre-roll wait: a slow disk or a slow decoder must not
 /// stall the open/seek forever.
 const PREROLL_TIMEOUT: Duration = Duration::from_millis(2000);
@@ -123,25 +124,32 @@ fn build_pipeline(
     // and owns it.  The actor's decode thread reads the AUDIO stream from
     // the file itself — decoupled from the demux, so video backpressure
     // can never starve the audio.
-    let host = cpal::default_host();
-    let audio_device = host.default_output_device();
-
-    let (audio, audio_actor) = if let Some(dev) = audio_device {
-        let (cmd_tx, ready_rx, actor) = spawn_audio_actor(path.to_string(), dev, pos, audio_track);
-        match ready_rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Ok(ready)) => (Some(AudioHandle::new(cmd_tx, ready)), Some(actor)),
-            Ok(Err(e)) => {
-                tracing::warn!("Audio pipeline failed: {e}; proceeding video-only");
-                (None, Some(actor))
+    let (audio, audio_actor, audio_warning) = if info.has_audio {
+        let host = cpal::default_host();
+        if let Some(dev) = host.default_output_device() {
+            let (cmd_tx, ready_rx, actor) =
+                spawn_audio_actor(path.to_string(), dev, pos, audio_track);
+            match ready_rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(Ok(ready)) => (Some(AudioHandle::new(cmd_tx, ready)), Some(actor), None),
+                Ok(Err(error)) => (None, Some(actor), Some(format!("音频输出不可用: {error}"))),
+                Err(error) => (
+                    None,
+                    Some(actor),
+                    Some(format!("音频输出启动失败: {error}")),
+                ),
             }
-            Err(_) => {
-                tracing::warn!("Audio actor startup timed out; proceeding video-only");
-                (None, Some(actor))
-            }
+        } else {
+            (None, None, Some("未找到音频输出设备".to_string()))
         }
     } else {
-        (None, None)
+        (None, None, None)
     };
+    if let Some(warning) = &audio_warning {
+        if !info.has_video {
+            return Err(warning.clone());
+        }
+        tracing::warn!("{warning}; proceeding video-only");
+    }
 
     // ── Video ────────────────────────────────────────────────
     // Only spawn the video decoder when the file actually has a video
@@ -170,7 +178,7 @@ fn build_pipeline(
         let audio_ready = match &audio {
             Some(a) => {
                 let need = (a.sample_rate as f64 * a.channels as f64 * AUDIO_PREROLL_SECS) as usize;
-                a.buffered_samples() >= need
+                a.buffered_samples() >= need || a.decoding_finished()
             }
             None => true, // video-only: nothing to pre-roll
         };
@@ -196,6 +204,7 @@ fn build_pipeline(
             duration: info.duration,
             audio_tracks: info.audio_tracks,
             video_tracks: info.video_tracks,
+            audio_warning,
         },
     ))
 }
@@ -217,10 +226,12 @@ pub struct PlaybackController {
     audio_track: Option<usize>,
     video_track: Option<usize>,
     /// Stream indices available in the current file.
-    audio_tracks: Vec<usize>,
-    video_tracks: Vec<usize>,
+    audio_tracks: Vec<TrackInfo>,
+    video_tracks: Vec<TrackInfo>,
+    audio_warning: Option<String>,
     /// Night mode compresses loud samples in the cpal callback.
     night_mode: bool,
+    equalizer: [f32; 5],
     /// PTS of the last displayed frame.  Sentinel -1.0 so a first frame at
     /// pts 0.0 is displayed (the dedupe threshold is |pts - last_pts| < 0.001).
     last_pts: f64,
@@ -250,6 +261,9 @@ pub struct PlaybackController {
     pending_play: bool,
     /// Position the pending pipeline is built for (0.0 on open, target on seek).
     pending_pos: f64,
+    step_requested: bool,
+    stepped: bool,
+    step_error: Option<String>,
 }
 
 impl Default for PlaybackController {
@@ -273,7 +287,9 @@ impl PlaybackController {
             video_track: None,
             audio_tracks: Vec::new(),
             video_tracks: Vec::new(),
+            audio_warning: None,
             night_mode: false,
+            equalizer: [0.0; 5],
             last_pts: -1.0,
             eof_seen: false,
             last_frame_at: None,
@@ -285,6 +301,9 @@ impl PlaybackController {
             generation: 0,
             pending_play: false,
             pending_pos: 0.0,
+            step_requested: false,
+            stepped: false,
+            step_error: None,
         }
     }
 
@@ -316,11 +335,15 @@ impl PlaybackController {
         self.file_path.as_deref()
     }
 
-    pub fn audio_tracks(&self) -> &[usize] {
+    pub fn audio_tracks(&self) -> &[TrackInfo] {
         &self.audio_tracks
     }
 
-    pub fn video_tracks(&self) -> &[usize] {
+    pub fn audio_warning(&self) -> Option<&str> {
+        self.audio_warning.as_deref()
+    }
+
+    pub fn video_tracks(&self) -> &[TrackInfo] {
         &self.video_tracks
     }
 
@@ -334,6 +357,10 @@ impl PlaybackController {
 
     pub fn night_mode(&self) -> bool {
         self.night_mode
+    }
+
+    pub fn equalizer(&self) -> [f32; 5] {
+        self.equalizer
     }
 
     /// Ring-buffer underflow count of the audio pipeline (diagnostics).
@@ -379,10 +406,12 @@ impl PlaybackController {
             Command::Play => self.do_play(),
             Command::Pause => self.do_pause(),
             Command::Toggle => self.do_toggle(),
+            Command::StepFrame => self.do_step_frame(),
             Command::Seek(pos) => self.do_seek(pos),
             Command::SetSpeed(s) => self.do_set_speed(s),
             Command::SetVolume(v) => self.do_set_volume(v),
             Command::SetNightMode(on) => self.do_set_night_mode(on),
+            Command::SetEqualizer(gains) => self.do_set_equalizer(gains),
             Command::SetAudioTrack(idx) => self.do_set_audio_track(idx),
             Command::SetVideoTrack(idx) => self.do_set_video_track(idx),
             Command::Stop => self.do_stop(),
@@ -432,6 +461,7 @@ impl PlaybackController {
         self.duration = info.duration;
         self.audio_tracks = info.audio_tracks;
         self.video_tracks = info.video_tracks;
+        self.audio_warning = info.audio_warning;
 
         // Attach the audio master clock before `reset` so position() derives
         // from the audio counter from the start (reset re-anchors the
@@ -464,6 +494,7 @@ impl PlaybackController {
             a.set_speed(self.speed);
             a.set_volume(self.volume);
             a.set_night_mode(self.night_mode);
+            a.set_equalizer(self.equalizer);
         }
 
         self.pipeline = Some(pipeline);
@@ -471,6 +502,7 @@ impl PlaybackController {
         if want_play {
             self.clock.play(pos);
             if let Some(a) = self.pipeline.as_ref().and_then(|p| p.audio.as_ref()) {
+                a.set_paused(false);
                 a.start_stream();
             }
             if let Some(cmd) = self.pipeline.as_ref().and_then(|p| p.video_cmd.as_ref()) {
@@ -508,6 +540,60 @@ impl PlaybackController {
     /// instead of alternating 2/3 vsyncs as the audio clock jitters.
     pub fn next_video_frame(&mut self, lookahead: f64) -> Option<VideoFrame> {
         self.poll_pending();
+
+        if let Some(error) = self
+            .pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.audio.as_ref())
+            .and_then(AudioHandle::take_error)
+        {
+            let position = self.clock.position();
+            if let Some(audio) = self
+                .pipeline
+                .as_mut()
+                .and_then(|pipeline| pipeline.audio.take())
+            {
+                audio.stop();
+            }
+            self.clock.pause();
+            self.clock.detach_audio();
+            self.clock.reset(position);
+            self.has_audio = false;
+            if self
+                .pipeline
+                .as_ref()
+                .is_some_and(|pipeline| pipeline.video.is_none())
+            {
+                self.state = PlaybackState::Error(error);
+            } else {
+                if self.state == PlaybackState::Playing {
+                    self.clock.play(position);
+                }
+                self.audio_warning = Some(error);
+            }
+        }
+
+        if self.step_requested {
+            let video = self.pipeline.as_ref().and_then(|p| p.video.as_ref())?;
+            while let Some(frame) = video.pop_frame() {
+                if frame.pts_secs > self.last_pts + 0.001 {
+                    if let Some(cmd) = self.pipeline.as_ref().and_then(|p| p.video_cmd.as_ref()) {
+                        let _ = cmd.send(DecoderCmd::Pause);
+                    }
+                    self.step_requested = false;
+                    self.stepped = true;
+                    self.last_pts = frame.pts_secs;
+                    self.clock.reset(frame.pts_secs);
+                    return Some(frame);
+                }
+            }
+            if video.finished() {
+                self.step_requested = false;
+                tracing::info!("No more video frames to step through");
+                self.step_error = Some("已到达最后一帧".into());
+            }
+            return None;
+        }
 
         // Audio-clock stall guard: if the audio sample counter has not
         // advanced for 150ms while playing, the audio ring is dry.  Fall
@@ -556,7 +642,12 @@ impl PlaybackController {
                 }
             }
         }
-        let clock_pos = self.clock.position() + lookahead;
+        let clock_pos = self.clock.position()
+            + if self.state == PlaybackState::Playing {
+                lookahead
+            } else {
+                0.0
+            };
         let (chosen, remaining) = match self.pipeline.as_ref().and_then(|p| p.video.as_ref()) {
             Some(video) => video.drain_upto(clock_pos),
             None => (None, 0),
@@ -609,6 +700,14 @@ impl PlaybackController {
         if !self.eof_seen {
             return;
         }
+        if self
+            .pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.audio.as_ref())
+            .is_some_and(|audio| !audio.finished())
+        {
+            return;
+        }
         let idle = self
             .last_frame_at
             .map(|t| t.elapsed())
@@ -625,10 +724,12 @@ impl PlaybackController {
         self.teardown();
 
         self.file_path = Some(path.to_string());
+        self.duration = 0.0;
         self.audio_track = None;
         self.video_track = None;
         self.audio_tracks.clear();
         self.video_tracks.clear();
+        self.audio_warning = None;
         self.pending_pos = 0.0;
         self.pending_play = false;
         // Freeze the clock at 0 while the worker probes/decodes.
@@ -641,6 +742,13 @@ impl PlaybackController {
     }
 
     fn do_play(&mut self) -> Result<(), String> {
+        if self.state == PlaybackState::Paused && self.stepped {
+            let pos = self.position();
+            self.do_seek(pos)?;
+            self.pending_play = true;
+            return Ok(());
+        }
+        self.step_requested = false;
         match &self.state {
             PlaybackState::Loading | PlaybackState::Seeking => {
                 // The pipeline is still being built: remember to start
@@ -717,6 +825,51 @@ impl PlaybackController {
         }
     }
 
+    fn do_step_frame(&mut self) -> Result<(), String> {
+        if !matches!(self.state, PlaybackState::Playing | PlaybackState::Paused) {
+            return Err("逐帧播放需要先打开视频并暂停".into());
+        }
+        if self
+            .pipeline
+            .as_ref()
+            .and_then(|p| p.video.as_ref())
+            .is_none()
+        {
+            return Err("当前文件没有视频轨道".into());
+        }
+        if self.state == PlaybackState::Playing {
+            self.do_pause()?;
+        }
+        let video = self
+            .pipeline
+            .as_ref()
+            .and_then(|p| p.video.as_ref())
+            .ok_or_else(|| "当前文件没有视频轨道".to_string())?;
+        if video.finished() && video.buffered() == 0 {
+            return Err("已到达最后一帧".into());
+        }
+        if !video.finished()
+            && let Some(cmd) = self.pipeline.as_ref().and_then(|p| p.video_cmd.as_ref())
+            && let Err(error) = cmd.send(DecoderCmd::Resume)
+        {
+            if video.buffered() == 0 {
+                return Err(format!("无法继续视频解码: {error}"));
+            }
+            tracing::warn!("视频解码已停止，将使用剩余帧: {error}");
+        }
+        self.step_error = None;
+        self.step_requested = true;
+        Ok(())
+    }
+
+    pub fn stepping(&self) -> bool {
+        self.step_requested
+    }
+
+    pub fn take_step_error(&mut self) -> Option<String> {
+        self.step_error.take()
+    }
+
     fn do_seek(&mut self, pos: f64) -> Result<(), String> {
         match &self.state {
             PlaybackState::Playing
@@ -728,8 +881,17 @@ impl PlaybackController {
             _ => return Err(format!("cannot seek from {:?}", self.state)),
         }
 
-        let clamped = pos.clamp(0.0, self.duration);
-        let was_playing = self.state == PlaybackState::Playing;
+        if !pos.is_finite() {
+            return Err("Seek position must be finite".into());
+        }
+        let clamped = if self.duration.is_finite() && self.duration > 0.0 {
+            pos.clamp(0.0, self.duration)
+        } else {
+            pos.max(0.0)
+        };
+        let was_playing = self.state == PlaybackState::Playing
+            || (matches!(self.state, PlaybackState::Loading | PlaybackState::Seeking)
+                && self.pending_play);
 
         self.teardown();
 
@@ -754,6 +916,9 @@ impl PlaybackController {
     }
 
     fn do_set_speed(&mut self, s: f64) -> Result<(), String> {
+        if !s.is_finite() || s <= 0.0 {
+            return Err("播放速度必须是正数".into());
+        }
         self.speed = s;
         self.clock.set_speed(s);
         if let Some(pipeline) = &self.pipeline
@@ -765,6 +930,9 @@ impl PlaybackController {
     }
 
     fn do_set_volume(&mut self, v: f32) -> Result<(), String> {
+        if !v.is_finite() {
+            return Err("音量必须是有限数值".into());
+        }
         self.volume = v.clamp(0.0, 1.0);
         if let Some(pipeline) = &self.pipeline
             && let Some(audio) = &pipeline.audio
@@ -784,26 +952,46 @@ impl PlaybackController {
         Ok(())
     }
 
-    fn do_set_audio_track(&mut self, idx: usize) -> Result<(), String> {
+    fn do_set_equalizer(&mut self, gains: [f32; 5]) -> Result<(), String> {
+        if gains
+            .iter()
+            .any(|gain| !gain.is_finite() || gain.abs() > EQUALIZER_GAIN_LIMIT)
+        {
+            return Err("均衡器增益必须在 -12 至 +12 dB 之间".into());
+        }
+        self.equalizer = gains;
+        if let Some(pipeline) = &self.pipeline
+            && let Some(audio) = &pipeline.audio
+        {
+            audio.set_equalizer(gains);
+        }
+        Ok(())
+    }
+
+    fn do_set_audio_track(&mut self, idx: Option<usize>) -> Result<(), String> {
         if self.audio_tracks.is_empty() {
             return Err("no audio track list".to_string());
         }
-        if !self.audio_tracks.contains(&idx) {
-            return Err(format!("audio track {idx} not found"));
+        if let Some(index) = idx
+            && !self.audio_tracks.iter().any(|track| track.index == index)
+        {
+            return Err(format!("audio track {index} not found"));
         }
-        self.audio_track = Some(idx);
+        self.audio_track = idx;
         let pos = self.position();
         self.do_seek(pos)
     }
 
-    fn do_set_video_track(&mut self, idx: usize) -> Result<(), String> {
+    fn do_set_video_track(&mut self, idx: Option<usize>) -> Result<(), String> {
         if self.video_tracks.is_empty() {
             return Err("no video track list".to_string());
         }
-        if !self.video_tracks.contains(&idx) {
-            return Err(format!("video track {idx} not found"));
+        if let Some(index) = idx
+            && !self.video_tracks.iter().any(|track| track.index == index)
+        {
+            return Err(format!("video track {index} not found"));
         }
-        self.video_track = Some(idx);
+        self.video_track = idx;
         let pos = self.position();
         self.do_seek(pos)
     }
@@ -820,6 +1008,7 @@ impl PlaybackController {
         self.audio_fallback = false;
         self.duration = 0.0;
         self.file_path = None;
+        self.audio_warning = None;
         self.pending_play = false;
         self.pending_pos = 0.0;
         Ok(())
@@ -847,6 +1036,9 @@ impl PlaybackController {
     /// join auxiliary threads, detach the audio clock.  Also invalidates
     /// any in-flight worker (its result will be dropped on arrival).
     fn teardown(&mut self) {
+        self.step_requested = false;
+        self.stepped = false;
+        self.step_error = None;
         self.generation += 1;
         self.pending = None;
         if let Some(mut pipeline) = self.pipeline.take() {
@@ -869,6 +1061,140 @@ impl Drop for PlaybackController {
 mod tests {
     use super::*;
 
+    #[test]
+    fn track_selection_can_return_to_default_while_seek_is_pending() {
+        let mut ctl = PlaybackController::new();
+        ctl.apply(Command::Open("/tmp/test_tracks.mkv".into()))
+            .unwrap();
+        ctl.apply(Command::Play).unwrap();
+        settle(&mut ctl, &[PlaybackState::Loading], Duration::from_secs(8));
+        assert_eq!(ctl.state(), &PlaybackState::Playing);
+        assert!(ctl.duration() > 2.0 && ctl.duration() < 4.0);
+        assert_eq!(ctl.audio_tracks().len(), 2);
+        assert_eq!(ctl.audio_tracks()[1].language.as_deref(), Some("zho"));
+        assert_eq!(ctl.audio_tracks()[1].title.as_deref(), Some("Commentary"));
+        let second = ctl.audio_tracks()[1].index;
+        ctl.apply(Command::SetAudioTrack(Some(second))).unwrap();
+        ctl.apply(Command::SetAudioTrack(None)).unwrap();
+        settle(&mut ctl, &[PlaybackState::Seeking], Duration::from_secs(8));
+        assert_eq!(ctl.audio_track(), None);
+        assert_eq!(ctl.state(), &PlaybackState::Playing);
+    }
+
+    #[test]
+    fn seeking_without_a_known_duration_preserves_the_requested_position() {
+        let mut ctl = PlaybackController::new();
+        ctl.duration = 30.0;
+        ctl.apply(Command::Open("/tmp/test_v.mp4".into())).unwrap();
+        assert_eq!(ctl.duration(), 0.0);
+        assert!(ctl.do_seek(f64::NAN).is_err());
+        assert_eq!(ctl.state(), &PlaybackState::Loading);
+        ctl.do_seek(1.5).unwrap();
+        assert_eq!(ctl.pending_pos, 1.5);
+    }
+
+    #[test]
+    fn audio_only_plays_to_end_or_reports_output_failure() {
+        let mut ctl = PlaybackController::new();
+        ctl.apply(Command::SetEqualizer([3.0, -3.0, 0.0, 0.0, 0.0]))
+            .unwrap();
+        ctl.apply(Command::Open("/tmp/test_audio.wav".into()))
+            .unwrap();
+        ctl.apply(Command::Play).unwrap();
+        settle(&mut ctl, &[PlaybackState::Loading], Duration::from_secs(8));
+        if let PlaybackState::Error(error) = ctl.state() {
+            assert!(std::env::var_os("OMNIVIEW_TEST_AUDIO_OUTPUT").is_none());
+            assert!(error.contains("音频"));
+            return;
+        }
+        assert_eq!(ctl.state(), &PlaybackState::Playing);
+        ctl.apply(Command::SetEqualizer([0.0, 0.0, 6.0, 0.0, 0.0]))
+            .unwrap();
+        assert!((ctl.duration() - 2.0).abs() < 0.05);
+        assert!(!ctl.audio_tracks().is_empty());
+        assert!(ctl.video_tracks().is_empty());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ctl.state() == &PlaybackState::Playing && Instant::now() < deadline {
+            ctl.next_video_frame(0.0);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ctl.state(), &PlaybackState::Ended);
+        assert!(
+            ctl.position() >= 1.9,
+            "audio ended early: {}",
+            ctl.position()
+        );
+    }
+
+    #[test]
+    fn silent_video_does_not_report_audio_output_failure() {
+        let mut ctl = PlaybackController::new();
+        ctl.apply(Command::Open("/tmp/test_v.mp4".into())).unwrap();
+        settle(&mut ctl, &[PlaybackState::Loading], Duration::from_secs(8));
+        assert_eq!(ctl.state(), &PlaybackState::Ready);
+        assert!(ctl.audio_tracks().is_empty());
+        assert!(ctl.audio_warning().is_none());
+    }
+
+    #[test]
+    fn video_with_failed_audio_output_reports_a_warning() {
+        let mut ctl = PlaybackController::new();
+        ctl.apply(Command::Open("/tmp/test_av.mp4".into())).unwrap();
+        settle(&mut ctl, &[PlaybackState::Loading], Duration::from_secs(8));
+        assert_eq!(ctl.state(), &PlaybackState::Ready);
+        if std::env::var_os("OMNIVIEW_TEST_AUDIO_OUTPUT").is_some() {
+            assert!(ctl.has_audio());
+        }
+        if !ctl.has_audio() {
+            assert!(ctl.audio_warning().is_some());
+        } else {
+            assert!(ctl.audio_warning().is_none());
+        }
+    }
+
+    #[test]
+    fn frame_step_advances_one_frame_and_resumes_playback() {
+        let mut ctl = PlaybackController::new();
+        ctl.apply(Command::Open("/tmp/test_v.mp4".into())).unwrap();
+        settle(&mut ctl, &[PlaybackState::Loading], Duration::from_secs(8));
+        assert_eq!(ctl.state(), &PlaybackState::Ready);
+        let first = ctl.next_video_frame(0.0).expect("first video frame");
+        ctl.apply(Command::Play).unwrap();
+        ctl.apply(Command::Pause).unwrap();
+        let mut previous = first.pts_secs;
+        for _ in 0..89 {
+            ctl.apply(Command::StepFrame).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let frame = loop {
+                if let Some(frame) = ctl.next_video_frame(0.0) {
+                    break frame;
+                }
+                assert!(ctl.stepping() && Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert!((frame.pts_secs - previous - 1.0 / 30.0).abs() < 0.002);
+            assert!((ctl.position() - frame.pts_secs).abs() < 0.001);
+            assert_eq!(ctl.state(), &PlaybackState::Paused);
+            previous = frame.pts_secs;
+        }
+        match ctl.apply(Command::StepFrame) {
+            Err(error) => assert!(error.contains("最后一帧")),
+            Ok(()) => {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while ctl.stepping() && Instant::now() < deadline {
+                    assert!(ctl.next_video_frame(0.0).is_none());
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(!ctl.stepping());
+                assert!(ctl.take_step_error().unwrap().contains("最后一帧"));
+            }
+        }
+        ctl.apply(Command::Play).unwrap();
+        settle(&mut ctl, &[PlaybackState::Seeking], Duration::from_secs(8));
+        assert_eq!(ctl.state(), &PlaybackState::Playing);
+        assert!(ctl.position() >= previous);
+    }
+
     /// Drive `poll_pending` until the controller leaves `wait_states` (or
     /// the deadline passes), so the async open/seek completes.
     fn settle(ctl: &mut PlaybackController, wait_states: &[PlaybackState], timeout: Duration) {
@@ -890,9 +1216,25 @@ mod tests {
         // SetVolume works from any state.
         c.apply(Command::SetVolume(1.5)).unwrap();
         assert_eq!(c.volume(), 1.0);
+        assert!(c.apply(Command::SetVolume(f32::NAN)).is_err());
+        assert_eq!(c.volume(), 1.0);
+        assert!(c.apply(Command::SetSpeed(f64::NAN)).is_err());
+        assert!(c.apply(Command::SetSpeed(0.0)).is_err());
+        assert_eq!(c.speed(), 1.0);
         // Stop from Idle is valid and stays Idle.
         c.apply(Command::Stop).unwrap();
         assert_eq!(c.state(), &PlaybackState::Idle);
+    }
+
+    #[test]
+    fn equalizer_rejects_invalid_gains_without_losing_previous_settings() {
+        let mut ctl = PlaybackController::new();
+        let gains = [-12.0, 0.0, 3.0, 12.0, -6.0];
+        ctl.apply(Command::SetEqualizer(gains)).unwrap();
+        assert_eq!(ctl.equalizer(), gains);
+        assert!(ctl.apply(Command::SetEqualizer([f32::NAN; 5])).is_err());
+        assert!(ctl.apply(Command::SetEqualizer([12.1; 5])).is_err());
+        assert_eq!(ctl.equalizer(), gains);
     }
 
     #[test]

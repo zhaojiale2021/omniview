@@ -1,4 +1,3 @@
-use glam::Mat4;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 use wgpu::{PresentMode, TextureUsages};
@@ -10,6 +9,7 @@ pub mod camera;
 pub mod quad;
 pub mod sphere;
 use camera::OrbitCamera;
+pub use quad::{AspectMode, Rotation};
 use quad::{Quad, QuadVertex};
 use sphere::{Sphere, Vertex};
 
@@ -33,6 +33,8 @@ pub struct Renderer {
     pub quad: Quad,
     pub quad_pipeline: wgpu::RenderPipeline,
     pub is_360: bool,
+    pub aspect_mode: AspectMode,
+    pub rotation: Rotation,
     pub camera_buffer: wgpu::Buffer,
     pub camera_bind_group: wgpu::BindGroup,
     pub texture_sampler: wgpu::Sampler,
@@ -222,7 +224,7 @@ impl Renderer {
             ],
         });
 
-        // Placeholder 1x1 textures (Y=255, Cb=128, Cr=128 → white).
+        // Placeholder 1x1 textures (limited-range black).
         let placeholder_y = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Placeholder"),
             size: wgpu::Extent3d {
@@ -261,7 +263,7 @@ impl Renderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &[255u8],
+            &[16u8],
             wgpu::ImageDataLayout {
                 offset: 0,
                 bytes_per_row: Some(1),
@@ -430,6 +432,8 @@ impl Renderer {
             quad,
             quad_pipeline,
             is_360: false,
+            aspect_mode: AspectMode::Fit,
+            rotation: Rotation::None,
             camera_buffer,
             camera_bind_group,
             texture_sampler,
@@ -491,22 +495,15 @@ impl Renderer {
         self.update_camera(&vp);
     }
 
-    /// Matrix for non-360 playback: scales the fullscreen quad so the video
-    /// keeps its native aspect ratio and is letterboxed/pillarboxed instead
-    /// of stretched to the window.  Videos of any resolution adapt
-    /// automatically; 360° mode uses the perspective camera instead.
+    /// Scale the 2D quad according to the selected display mode.
     fn quad_view_proj(&self, window_aspect: f32) -> [[f32; 4]; 4] {
-        let (vw, vh) = self.video_size;
-        if vw == 0 || vh == 0 {
-            return Mat4::IDENTITY.to_cols_array_2d();
-        }
-        let video_aspect = vw as f32 / vh as f32;
-        // Scale factors in NDC.  When the window is wider than the video,
-        // fit by height (scale x down); when it is narrower, fit by width
-        // (scale y down).
-        let sx = (video_aspect / window_aspect).min(1.0);
-        let sy = (window_aspect / video_aspect).min(1.0);
-        Mat4::from_scale(glam::Vec3::new(sx, sy, 1.0)).to_cols_array_2d()
+        quad::transform(
+            self.video_size,
+            window_aspect,
+            self.aspect_mode,
+            self.rotation,
+        )
+        .to_cols_array_2d()
     }
 
     /// Estimated seconds until the next vsync.  A texture uploaded now is
@@ -524,6 +521,16 @@ impl Renderer {
     /// Upload an NV12 video frame into the GPU textures.  YUV→RGB is left
     /// to the fragment shader, so the CPU only copies planar data (about
     /// half the bytes of RGBA) and never runs an RGB conversion matrix.
+    pub fn clear_video_frame(&mut self) {
+        self.video_size = (0, 0);
+        self.video_bind_group = None;
+        self.y_texture = None;
+        self.y_texture_view = None;
+        self.uv_texture = None;
+        self.uv_texture_view = None;
+        self.camera.dirty = true;
+    }
+
     pub fn upload_video_frame(&mut self, frame: &VideoFrame) {
         let (width, height) = (frame.width, frame.height);
         if width == 0 || height == 0 {
@@ -937,11 +944,10 @@ impl Renderer {
         self.egui_state.egui_ctx().clone()
     }
 
-    /// Save the current video frame (no UI) as a PNG.  Returns false if
-    /// there is no frame yet.  Blocks briefly for the GPU readback.
-    pub fn save_frame_png(&mut self, path: &str) -> bool {
+    /// Save the current video frame (no UI) as a PNG.
+    pub fn save_frame_png(&mut self, path: &std::path::Path) -> Result<(), String> {
         let (Some(y_tex), Some(uv_tex)) = (&self.y_texture, &self.uv_texture) else {
-            return false;
+            return Err("尚无可截图的视频画面".into());
         };
         let (w, h) = (y_tex.width(), y_tex.height());
         let uv_w = uv_tex.width();
@@ -1026,9 +1032,9 @@ impl Renderer {
             let _ = tx.send(r);
         });
         self.device.poll(wgpu::Maintain::Wait);
-        if rx.recv().is_err() {
-            return false;
-        }
+        rx.recv()
+            .map_err(|error| format!("读取截图失败: {error}"))?
+            .map_err(|error| format!("读取截图失败: {error}"))?;
         let data = slice.get_mapped_range();
         let y = &data[..y_size as usize];
         // UV texture texels are [Cb, Cr, 0, 255] in Rgba8; read directly.
@@ -1049,9 +1055,10 @@ impl Renderer {
                 rgba.extend_from_slice(&[r as u8, g as u8, b as u8, 255]);
             }
         }
-        let ok = image::save_buffer(path, &rgba, w, h, image::ColorType::Rgba8).is_ok();
+        let result = image::save_buffer(path, &rgba, w, h, image::ColorType::Rgba8)
+            .map_err(|error| format!("保存截图失败: {error}"));
         drop(data);
         staging.unmap();
-        ok
+        result
     }
 }

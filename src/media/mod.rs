@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod clock;
 pub mod demux;
+pub mod embedded_subtitle;
 pub mod playback;
 pub mod subtitle;
 pub mod thumb;

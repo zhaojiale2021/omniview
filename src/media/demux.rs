@@ -20,6 +20,28 @@ use std::time::Duration;
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::{format, media};
 
+#[derive(Debug, Clone)]
+pub struct TrackInfo {
+    pub index: usize,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub codec: String,
+}
+
+impl TrackInfo {
+    pub fn label(&self, kind: &str) -> String {
+        let mut parts = vec![format!("{kind} {}", self.index)];
+        if let Some(language) = &self.language {
+            parts.push(language.clone());
+        }
+        if let Some(title) = &self.title {
+            parts.push(title.clone());
+        }
+        parts.push(self.codec.clone());
+        parts.join(" · ")
+    }
+}
+
 // ── Public types ────────────────────────────────────────────────────
 
 /// Stream metadata gathered during the probe phase.
@@ -36,8 +58,8 @@ pub struct DemuxInfo {
     pub fps: f64,
     pub duration: f64,
     pub has_audio: bool,
-    pub audio_tracks: Vec<usize>,
-    pub video_tracks: Vec<usize>,
+    pub audio_tracks: Vec<TrackInfo>,
+    pub video_tracks: Vec<TrackInfo>,
 }
 
 /// Commands sent to the demux thread.
@@ -164,9 +186,22 @@ fn demux_loop(
     let mut audio_tracks = Vec::new();
     let mut video_tracks = Vec::new();
     for s in input.streams() {
+        let metadata = s.metadata();
+        let track = TrackInfo {
+            index: s.index(),
+            language: metadata
+                .get("language")
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            title: metadata
+                .get("title")
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            codec: s.parameters().id().name().to_string(),
+        };
         match s.parameters().medium() {
-            media::Type::Audio => audio_tracks.push(s.index()),
-            media::Type::Video => video_tracks.push(s.index()),
+            media::Type::Audio => audio_tracks.push(track),
+            media::Type::Video => video_tracks.push(track),
             _ => {}
         }
     }
@@ -176,18 +211,40 @@ fn demux_loop(
         None => input.streams().best(media::Type::Video),
     };
     let audio_stream = input.streams().best(media::Type::Audio);
+    if video_stream.is_none() && audio_stream.is_none() {
+        let message = "文件中没有可播放的音频或视频轨道".to_string();
+        tracing::error!("{message}: {path}");
+        let _ = ready_tx.send(Err(message));
+        return;
+    }
 
-    let (has_video, width, height, fps, duration) = if let Some(ref vs) = video_stream {
-        let time_base = vs.time_base();
+    let duration = video_stream
+        .as_ref()
+        .or(audio_stream.as_ref())
+        .and_then(|stream| {
+            let time_base = stream.time_base();
+            (stream.duration() > 0 && time_base.numerator() > 0 && time_base.denominator() > 0)
+                .then(|| {
+                    stream.duration() as f64 * time_base.numerator() as f64
+                        / time_base.denominator() as f64
+                })
+        })
+        .or_else(|| {
+            (input.duration() > 0)
+                .then(|| input.duration() as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE))
+        })
+        .unwrap_or_else(|| {
+            tracing::warn!("No usable duration found for {path}");
+            0.0
+        });
+
+    let (has_video, width, height, fps) = if let Some(ref vs) = video_stream {
         let rate = vs.rate();
         let fps_val = if rate.denominator() > 0 {
             rate.numerator() as f64 / rate.denominator() as f64
         } else {
             0.0
         };
-        let dur =
-            vs.duration() as f64 * time_base.numerator() as f64 / time_base.denominator() as f64;
-
         // Open decoder briefly to get width/height.
         let ctx = match ffmpeg::codec::context::Context::from_parameters(vs.parameters()) {
             Ok(c) => c,
@@ -207,9 +264,9 @@ fn demux_loop(
                 return;
             }
         };
-        (true, decoder.width(), decoder.height(), fps_val, dur)
+        (true, decoder.width(), decoder.height(), fps_val)
     } else {
-        (false, 0, 0, 0.0, 0.0)
+        (false, 0, 0, 0.0)
     };
 
     let has_audio = audio_stream.is_some();
@@ -340,5 +397,21 @@ mod tests {
             .unwrap();
         assert!(info.width > 0 && info.height > 0 && info.duration > 0.0);
         assert!(info.has_video);
+    }
+
+    #[test]
+    fn probes_audio_only_duration() {
+        let demux = Demux::open("/tmp/test_audio.wav", 0.0, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let info = loop {
+            if let Some(result) = demux.poll_ready() {
+                break result.unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(info.has_audio);
+        assert!(!info.has_video);
+        assert!((info.duration - 2.0).abs() < 0.05);
     }
 }
