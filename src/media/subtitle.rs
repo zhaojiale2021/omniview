@@ -81,9 +81,10 @@ pub fn read_subtitle(path: &Path, encoding: SubtitleEncoding) -> io::Result<Stri
         ));
     }
     let units: Vec<u16> = data
-        .chunks_exact(2)
-        .map(|pair| {
-            let bytes = [pair[0], pair[1]];
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&bytes| {
             if little_endian {
                 u16::from_le_bytes(bytes)
             } else {
